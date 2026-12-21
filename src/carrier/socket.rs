@@ -35,8 +35,10 @@ struct SharedState {
     request_handler: RwLock<Option<RequestHandler>>,
     pending: egress::PendingMap,
     connected: Arc<AtomicBool>,
-    /// dispatch task handle (including reader_task), aborted on disconnect.
-    reader_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Envelope dispatch task, aborted and awaited on disconnect.
+    dispatch_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Raw socket reader task, aborted and awaited on disconnect.
+    wire_reader_handle: Mutex<Option<JoinHandle<()>>>,
     /// inflight handler tasks, all aborted on disconnect.
     inflight: Mutex<JoinSet<()>>,
 }
@@ -98,7 +100,8 @@ impl SocketTransport {
                 request_handler: RwLock::new(None),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 connected: Arc::new(AtomicBool::new(false)),
-                reader_handle: Mutex::new(None),
+                dispatch_handle: Mutex::new(None),
+                wire_reader_handle: Mutex::new(None),
                 inflight: Mutex::new(JoinSet::new()),
             }),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -289,7 +292,6 @@ impl XacppTransport for SocketTransport {
         *self.egress.lock().await = Some(egress.clone());
 
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(256);
-        // Frame read task: no separate tracking needed, automatically stops when dispatch task drops frame_rx.
         // Binary wire: chunk-read the stream into the frame decoder.
         // `DATA_JSON` payloads forward to the dispatch task (envelope
         // channel). Every other frame routes into the registered transfer
@@ -297,7 +299,7 @@ impl XacppTransport for SocketTransport {
         // are re-read per frame so a late registration (responder side,
         // after connect) routes immediately.
         let reader_hooks = Arc::clone(&self.transfer_hooks);
-        tokio::spawn(async move {
+        let wire_reader_handle = tokio::spawn(async move {
             let mut decoder = FrameDecoder::new();
             let mut buf = [0u8; 8192];
             // SPEC §5 disconnect discipline: when the reader observes the
@@ -379,7 +381,8 @@ impl XacppTransport for SocketTransport {
         });
 
         self.shared.connected.store(true, Ordering::Release);
-        *self.shared.reader_handle.lock().await = Some(dispatch_handle);
+        *self.shared.wire_reader_handle.lock().await = Some(wire_reader_handle);
+        *self.shared.dispatch_handle.lock().await = Some(dispatch_handle);
 
         log::debug!("connect: socket transport connected");
         Ok(())
@@ -402,10 +405,27 @@ impl XacppTransport for SocketTransport {
             egress.close();
         }
 
-        // Abort reader task
-        if let Some(handle) = self.shared.reader_handle.lock().await.take() {
+        // Take and cancel both tasks before awaiting either one, so lock
+        // scheduling cannot delay the wire reader's cancellation.
+        let dispatch_handle = self.shared.dispatch_handle.lock().await.take();
+        let wire_reader_handle = self.shared.wire_reader_handle.lock().await.take();
+        if let Some(handle) = &dispatch_handle {
             handle.abort();
         }
+        if let Some(handle) = &wire_reader_handle {
+            handle.abort();
+        }
+
+        // Dropping dispatch's frame receiver does not wake a reader blocked
+        // in `read()`: cancellation above is explicit and exit is confirmed.
+        let wire_reader_result = match wire_reader_handle {
+            Some(handle) => Some(handle.await),
+            None => None,
+        };
+        let dispatch_result = match dispatch_handle {
+            Some(handle) => Some(handle.await),
+            None => None,
+        };
 
         // Abort all inflight handler tasks
         {
@@ -415,6 +435,19 @@ impl XacppTransport for SocketTransport {
         }
 
         self.shared.pending.lock().await.clear();
+
+        for (task, result) in [
+            ("dispatch", dispatch_result),
+            ("wire reader", wire_reader_result),
+        ] {
+            if let Some(Err(error)) = result
+                && !error.is_cancelled()
+            {
+                return Err(XacppError::Internal(format!(
+                    "disconnect: {task} task failed: {error}"
+                )));
+            }
+        }
 
         log::debug!("disconnect: socket transport disconnected");
         Ok(())
