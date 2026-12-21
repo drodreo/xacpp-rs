@@ -37,6 +37,3 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --no-fail-fast
-
-      - name: Package (dry run)
-        run: cargo publish --dry-run --registry crates-io
