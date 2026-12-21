@@ -168,7 +168,10 @@ pub(crate) fn spawn_egress(
                 item = rx.recv() => DrainEvent::Item(item),
             };
             match event {
-                DrainEvent::Control(Some(EgressItem::Frame { frame, write_ack: _ })) => {
+                DrainEvent::Control(Some(EgressItem::Frame {
+                    frame,
+                    write_ack: _,
+                })) => {
                     if write_frame(&mut writer, &frame).await.is_err() {
                         // Connection dead: fail fast everything, now and later.
                         task_connected.store(false, Ordering::Release);
@@ -248,8 +251,12 @@ mod tests {
         let connected = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (closed_tx, _closed_rx) = watch::channel(false);
-        let (egress, _handle) =
-            spawn_egress(boxed, Arc::clone(&connected), Arc::clone(&pending), closed_tx);
+        let (egress, _handle) = spawn_egress(
+            boxed,
+            Arc::clone(&connected),
+            Arc::clone(&pending),
+            closed_tx,
+        );
 
         // Larger than the pipe buffer: the drain task parks inside write_frame.
         egress.send_faf(vec![0xAA; BLOCK]).unwrap();
@@ -263,7 +270,10 @@ mod tests {
 
         let mut block = vec![0u8; BLOCK];
         reader.read_exact(&mut block).await.unwrap();
-        assert!(block.iter().all(|&b| b == 0xAA), "blocking frame comes first");
+        assert!(
+            block.iter().all(|&b| b == 0xAA),
+            "blocking frame comes first"
+        );
 
         let mut ctrl = vec![0u8; 10];
         reader.read_exact(&mut ctrl).await.unwrap();
@@ -289,8 +299,12 @@ mod tests {
         let connected = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (closed_tx, _closed_rx) = watch::channel(false);
-        let (egress, handle) =
-            spawn_egress(boxed, Arc::clone(&connected), Arc::clone(&pending), closed_tx);
+        let (egress, handle) = spawn_egress(
+            boxed,
+            Arc::clone(&connected),
+            Arc::clone(&pending),
+            closed_tx,
+        );
 
         drop(reader);
         let _ = egress.send_faf(vec![1u8; 1024]);

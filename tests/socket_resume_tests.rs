@@ -133,14 +133,15 @@ async fn run_receiver_disconnect_scenario(establish_delay: Duration) {
     tb1.disconnect().await.unwrap();
     ta1.disconnect().await.unwrap();
 
-    // Batch 2: written AFTER the disconnect. The frames enter the sender's
-    // state machine first (sink.rs: "frames enter the state machine before
-    // the egress attempt"); the egress attempt races a dead connection and
-    // fails harmlessly — the transaction stays pending and fully written
-    // (`finish` will declare it), with its unconfirmed frames retained.
-    for chunk in payload[first_batch..].chunks(64 * 1024) {
-        sink.write(chunk).await.unwrap();
-    }
+    // Batch 2: sink writes across a disconnect park without emitting and
+    // drain after the recovery handshake on the re-wired connection
+    // (docs/streams.md). Keep the task so the same sink can finish below.
+    let write_task = tokio::spawn(async move {
+        for chunk in payload[first_batch..].chunks(64 * 1024) {
+            sink.write(chunk).await.unwrap();
+        }
+        sink
+    });
     // Give any in-flight bytes ample time to travel and be dropped: the
     // receiver's mount is detached, so whatever still arrives on the dead
     // connection is dropped, never routed into session state.
@@ -149,6 +150,10 @@ async fn run_receiver_disconnect_scenario(establish_delay: Duration) {
         delivered.load(std::sync::atomic::Ordering::SeqCst),
         first_batch,
         "frames arriving after the disconnect must be dropped by the detached mount"
+    );
+    assert!(
+        !write_task.is_finished(),
+        "sink writes must remain parked while the session is unwired"
     );
 
     // Reconnection: same sessions, fresh transport. The receiver wires
@@ -168,6 +173,11 @@ async fn run_receiver_disconnect_scenario(establish_delay: Duration) {
         .wire(Arc::clone(&ta2) as Arc<dyn XacppTransport>)
         .await
         .unwrap();
+
+    let sink = tokio::time::timeout(Duration::from_secs(5), write_task)
+        .await
+        .expect("parked writes drain after the recovery handshake")
+        .expect("writer task");
 
     // Deterministic closure: the receiver holds an OPEN INCOMPLETE slot
     // (batch 1) ⇒ verdict `Resumed` ⇒ the gate lifts and the unconfirmed

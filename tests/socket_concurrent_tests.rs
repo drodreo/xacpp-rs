@@ -450,3 +450,39 @@ async fn test_closed_late_subscriber_reads_state() {
         "late subscriber must read closed state via borrow()"
     );
 }
+
+/// Disconnect must cancel the frame dispatcher even when the peer stays open and silent.
+#[tokio::test(flavor = "current_thread")]
+async fn disconnect_reaps_frame_dispatcher_while_peer_stays_open() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let client = Arc::new(SocketTransport::connect_to(addr));
+    client
+        .on_request(Arc::new(|_session_id, _payload| {
+            Box::pin(async { Ok(XacppResponse::acknowledge()) }) as _
+        }))
+        .unwrap();
+
+    let baseline = metrics.num_alive_tasks();
+    client.connect().await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    drop(listener);
+    assert_eq!(metrics.num_alive_tasks(), baseline + 3);
+
+    client.disconnect().await.unwrap();
+    drop(client);
+    for _ in 0..50 {
+        if metrics.num_alive_tasks() == baseline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        baseline,
+        "disconnect must reap the frame dispatcher while the peer is still open"
+    );
+
+    drop(server);
+}
