@@ -451,9 +451,9 @@ async fn test_closed_late_subscriber_reads_state() {
     );
 }
 
-/// Disconnect must cancel the wire reader even when the peer stays open and silent.
+/// Disconnect must cancel the frame dispatcher even when the peer stays open and silent.
 #[tokio::test(flavor = "current_thread")]
-async fn disconnect_reaps_wire_reader_while_peer_stays_open() {
+async fn disconnect_reaps_frame_dispatcher_while_peer_stays_open() {
     let metrics = tokio::runtime::Handle::current().metrics();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -481,7 +481,7 @@ async fn disconnect_reaps_wire_reader_while_peer_stays_open() {
     assert_eq!(
         metrics.num_alive_tasks(),
         baseline,
-        "disconnect must reap the wire reader while the peer is still open"
+        "disconnect must reap the frame dispatcher while the peer is still open"
     );
 
     drop(server);

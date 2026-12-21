@@ -30,15 +30,15 @@ use crate::wire::message::{XacppEnvelope, XacppRequest, XacppResponse};
 type BoxedWriter = Pin<Box<dyn AsyncWrite + Send>>;
 type BoxedReader = Pin<Box<dyn AsyncBufRead + Send>>;
 
-/// Shared state: accessed via Arc between reader task and inflight handler tasks.
+/// Shared state: accessed via Arc between socket tasks and inflight handler tasks.
 struct SharedState {
     request_handler: RwLock<Option<RequestHandler>>,
     pending: egress::PendingMap,
     connected: Arc<AtomicBool>,
-    /// Envelope dispatch task, aborted and awaited on disconnect.
-    dispatch_handle: Mutex<Option<JoinHandle<()>>>,
-    /// Raw socket reader task, aborted and awaited on disconnect.
-    wire_reader_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Envelope processing task, aborted and awaited on disconnect.
+    envelope_processor_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Frame decoding and dispatch task, aborted and awaited on disconnect.
+    frame_dispatcher_handle: Mutex<Option<JoinHandle<()>>>,
     /// inflight handler tasks, all aborted on disconnect.
     inflight: Mutex<JoinSet<()>>,
 }
@@ -60,7 +60,7 @@ pub struct SocketTransport {
     addr: Option<String>,
     /// Inbound transfer hooks (registered by the wired transfer session
     /// through `TransferWiring::on_transfer_activity`; `None` = unwired —
-    /// non-envelope frames are debug-ignored). Shared with the reader task
+    /// non-envelope frames are debug-ignored). Shared with the frame dispatcher
     /// so a late registration routes inbound frames immediately.
     transfer_hooks: Arc<tokio::sync::RwLock<Option<TransferActivityHandlers>>>,
     /// Connection operation mutex, ensures connect / disconnect do not execute concurrently.
@@ -100,8 +100,8 @@ impl SocketTransport {
                 request_handler: RwLock::new(None),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 connected: Arc::new(AtomicBool::new(false)),
-                dispatch_handle: Mutex::new(None),
-                wire_reader_handle: Mutex::new(None),
+                envelope_processor_handle: Mutex::new(None),
+                frame_dispatcher_handle: Mutex::new(None),
                 inflight: Mutex::new(JoinSet::new()),
             }),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -132,8 +132,8 @@ impl SocketTransport {
             .ok_or(XacppError::NotConnected)
     }
 
-    /// Reader task: read frames from TCP connection, parse, dispatch.
-    async fn reader_task(
+    /// Envelope processor: decode DATA_JSON payloads and route requests and responses.
+    async fn envelope_processor_task(
         mut frame_rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
         egress: Egress,
         shared: Arc<SharedState>,
@@ -152,7 +152,7 @@ impl SocketTransport {
                 Err(e) => {
                     let text = String::from_utf8_lossy(&data);
                     log::warn!(
-                        "reader: failed to parse envelope ({} bytes): {e}\n  raw: {text}",
+                        "envelope processor: failed to parse envelope ({} bytes): {e}\n  raw: {text}",
                         data.len()
                     );
                     continue;
@@ -212,7 +212,9 @@ impl SocketTransport {
                         match Self::serialize_envelope(&response) {
                             Ok(frame) => {
                                 if let Err(e) = egress.send_acked(frame).await {
-                                    log::warn!("reader: failed to send no_handler response: {e}");
+                                    log::warn!(
+                                        "envelope processor: failed to send no_handler response: {e}"
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -230,7 +232,9 @@ impl SocketTransport {
                         // Fire-and-forget ack: silently consumed.
                         Some(PendingSlot::Drop) => {}
                         None => {
-                            log::warn!("reader: received response for unknown request {id}");
+                            log::warn!(
+                                "envelope processor: received response for unknown request {id}"
+                            );
                         }
                     }
                 }
@@ -239,7 +243,7 @@ impl SocketTransport {
 
         // Cleanup on exit: connection dead — fail fast subsequent sends,
         // drop pending waiters, shut the egress down.
-        log::info!("reader: task exited, cleaning up");
+        log::info!("envelope processor: task exited, cleaning up");
         shared.connected.store(false, Ordering::Release);
         shared.pending.lock().await.clear();
         egress.close();
@@ -293,16 +297,16 @@ impl XacppTransport for SocketTransport {
 
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(256);
         // Binary wire: chunk-read the stream into the frame decoder.
-        // `DATA_JSON` payloads forward to the dispatch task (envelope
+        // `DATA_JSON` payloads forward to the envelope processor (envelope
         // channel). Every other frame routes into the registered transfer
         // hooks (control dispatch + `DATA_BINARY` reassembly). The hooks
         // are re-read per frame so a late registration (responder side,
         // after connect) routes immediately.
         let reader_hooks = Arc::clone(&self.transfer_hooks);
-        let wire_reader_handle = tokio::spawn(async move {
+        let frame_dispatcher_handle = tokio::spawn(async move {
             let mut decoder = FrameDecoder::new();
             let mut buf = [0u8; 8192];
-            // SPEC §5 disconnect discipline: when the reader observes the
+            // SPEC §5 disconnect discipline: when the frame dispatcher observes the
             // connection's death (EOF / read error / fatal decode), it
             // detaches the transfer hooks BEFORE exiting — the earliest
             // point this end can know the connection is gone. Frames that
@@ -328,7 +332,7 @@ impl XacppTransport for SocketTransport {
                             // SPEC §7): decoder state is drained — surface as
                             // a connection error and tear down.
                             Err(e) => {
-                                log::error!("reader: fatal frame decode error: {e}");
+                                log::error!("frame dispatcher: fatal frame decode error: {e}");
                                 let io_err =
                                     std::io::Error::new(std::io::ErrorKind::InvalidData, e);
                                 let _ = frame_tx.send(Err(io_err)).await;
@@ -342,7 +346,7 @@ impl XacppTransport for SocketTransport {
                                     // SPEC §5: any inbound frame refreshes the
                                     // peer-activity clock. Envelope frames never
                                     // reach the transfer dispatch point, so the
-                                    // reader refreshes here — an envelope-only
+                                    // frame dispatcher refreshes here — an envelope-only
                                     // connection must not look like a silent
                                     // peer to the clock.
                                     let hooks = reader_hooks.read().await.clone();
@@ -359,7 +363,7 @@ impl XacppTransport for SocketTransport {
                                         (hooks.on_frame)(frame).await;
                                     } else {
                                         log::debug!(
-                                            "reader: ignoring non-DATA_JSON frame (type {other:?}) — no transfer session wired"
+                                            "frame dispatcher: ignoring non-DATA_JSON frame (type {other:?}) — no transfer session wired"
                                         );
                                     }
                                 }
@@ -376,13 +380,13 @@ impl XacppTransport for SocketTransport {
         });
 
         let shared = Arc::clone(&self.shared);
-        let dispatch_handle = tokio::spawn(async move {
-            Self::reader_task(frame_rx, egress, shared).await;
+        let envelope_processor_handle = tokio::spawn(async move {
+            Self::envelope_processor_task(frame_rx, egress, shared).await;
         });
 
         self.shared.connected.store(true, Ordering::Release);
-        *self.shared.wire_reader_handle.lock().await = Some(wire_reader_handle);
-        *self.shared.dispatch_handle.lock().await = Some(dispatch_handle);
+        *self.shared.frame_dispatcher_handle.lock().await = Some(frame_dispatcher_handle);
+        *self.shared.envelope_processor_handle.lock().await = Some(envelope_processor_handle);
 
         log::debug!("connect: socket transport connected");
         Ok(())
@@ -406,23 +410,23 @@ impl XacppTransport for SocketTransport {
         }
 
         // Take and cancel both tasks before awaiting either one, so lock
-        // scheduling cannot delay the wire reader's cancellation.
-        let dispatch_handle = self.shared.dispatch_handle.lock().await.take();
-        let wire_reader_handle = self.shared.wire_reader_handle.lock().await.take();
-        if let Some(handle) = &dispatch_handle {
+        // scheduling cannot delay the frame dispatcher's cancellation.
+        let envelope_processor_handle = self.shared.envelope_processor_handle.lock().await.take();
+        let frame_dispatcher_handle = self.shared.frame_dispatcher_handle.lock().await.take();
+        if let Some(handle) = &envelope_processor_handle {
             handle.abort();
         }
-        if let Some(handle) = &wire_reader_handle {
+        if let Some(handle) = &frame_dispatcher_handle {
             handle.abort();
         }
 
-        // Dropping dispatch's frame receiver does not wake a reader blocked
-        // in `read()`: cancellation above is explicit and exit is confirmed.
-        let wire_reader_result = match wire_reader_handle {
+        // Dropping the envelope processor's frame receiver does not wake a
+        // frame dispatcher blocked in `read()`: cancellation above is explicit.
+        let frame_dispatcher_result = match frame_dispatcher_handle {
             Some(handle) => Some(handle.await),
             None => None,
         };
-        let dispatch_result = match dispatch_handle {
+        let envelope_processor_result = match envelope_processor_handle {
             Some(handle) => Some(handle.await),
             None => None,
         };
@@ -437,8 +441,8 @@ impl XacppTransport for SocketTransport {
         self.shared.pending.lock().await.clear();
 
         for (task, result) in [
-            ("dispatch", dispatch_result),
-            ("wire reader", wire_reader_result),
+            ("envelope processor", envelope_processor_result),
+            ("frame dispatcher", frame_dispatcher_result),
         ] {
             if let Some(Err(error)) = result
                 && !error.is_cancelled()
